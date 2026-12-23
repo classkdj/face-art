@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>입에서 쏟아지는 빛</title>
+<script src="https://cdn.jsdelivr.net/npm/p5@1.11.11/lib/p5.min.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 100%; }
+  canvas { display: block; }
+  #tap {
+    position: fixed; inset: 0; z-index: 10;
+    background: #000; color: #fff;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 18px; font-family: system-ui, -apple-system, sans-serif; text-align: center;
+  }
+  #tap b { font-size: 34px; font-weight: 700; }
+  #tap span { font-size: 18px; color: #9aa; }
+</style>
+</head>
+<body>
+
+<div id="tap">
+  <b>화면을 한 번 눌러 주세요</b>
+  <span>전체 화면으로 바뀌고 카메라가 켜집니다</span>
+</div>
+
+<script>
+let video, faceMesh;
+let faces = [];
+let drops = [];
+let msg = '불러오는 중...';
+let spawnAcc = 0;
+let started = false;
+let wakeLock = null;
+let shownOpen = 0;                 // 화면에 표시할 때 부드럽게
+
+const DEBUG     = new URLSearchParams(location.search).has('debug');
+const OPEN_MIN  = 0.18;            // 이 값을 넘으면 쏟아지기 시작
+const OPEN_FULL = 0.42;            // 이쯤이면 최대
+const MAX_DROPS = 360;
+
+// 단계별 성질 — 입을 벌릴수록 아래로 내려간다
+const STAGES = [
+  { name: '다물었어요', rate: 0,    speed: [0, 0],   spread: 0,    size: [0, 0],   life: [0, 0],
+    colors: [[160, 200, 220]] },
+  { name: '살짝',       rate: 0.04, speed: [2, 5],   spread: 0.20, size: [7, 16],  life: [800, 1400],
+    colors: [[120, 230, 255], [160, 255, 220], [180, 200, 255]] },
+  { name: '보통',       rate: 0.11, speed: [4, 9],   spread: 0.42, size: [11, 26], life: [1000, 1700],
+    colors: [[160, 255, 220], [255, 230, 140], [255, 255, 255], [140, 220, 255]] },
+  { name: '활짝!',      rate: 0.24, speed: [7, 16],  spread: 0.78, size: [14, 40], life: [1100, 2000],
+    colors: [[255, 120, 180], [255, 200, 80], [255, 255, 255], [180, 255, 255], [255, 150, 255]] }
+];
+
+function loadLib(src) {
+  return new Promise((ok, no) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = ok; s.onerror = no;
+    document.head.appendChild(s);
+  });
+}
+
+// ---- 전체화면 · 가로 고정 · 화면 꺼짐 방지 ----
+async function enterShowMode() {
+  if (started) return;
+  started = true;
+  document.getElementById('tap').style.display = 'none';
+  try { await document.documentElement.requestFullscreen(); } catch (e) {}
+  try { await screen.orientation.lock('landscape'); } catch (e) {}
+  requestWakeLock();
+}
+
+async function requestWakeLock() {
+  try {
+    if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+  } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') requestWakeLock();
+});
+document.getElementById('tap').addEventListener('click', enterShowMode);
+document.getElementById('tap').addEventListener('touchstart', enterShowMode);
+
+// ---- p5 ----
+function setup() {
+  createCanvas(windowWidth, windowHeight);
+  pixelDensity(1);
+
+  video = createCapture({ video: { facingMode: 'user' }, audio: false });
+  video.hide();
+
+  loadLib('https://unpkg.com/ml5@1/dist/ml5.min.js')
+    .then(() => {
+      msg = '얼굴 인식 준비 중...';
+      faceMesh = ml5.faceMesh({ maxFaces: 1, refineLandmarks: false }, () => {
+        msg = '';
+        faceMesh.detectStart(video, (r) => { faces = r; });
+      });
+    })
+    .catch(() => { msg = 'ml5를 못 불러왔습니다'; });
+}
+
+function windowResized() {
+  resizeCanvas(windowWidth, windowHeight);
+}
+
+function stageIndex(open) {
+  if (open <= OPEN_MIN) return 0;
+  if (open < 0.26) return 1;
+  if (open < 0.34) return 2;
+  return 3;
+}
+
+function spawn(cx, cy, k, st, s) {
+  if (drops.length >= MAX_DROPS) return;
+  const c = st.colors[floor(random(st.colors.length))];
+  const a = random(-PI * st.spread, PI * st.spread);     // 벌릴수록 넓게 퍼진다
+  const sp = random(st.speed[0], st.speed[1]) * k;
+  const life = random(st.life[0], st.life[1]);
+  drops.push({
+    x: cx + random(-14, 14) * k,
+    y: cy + random(-6, 6) * k,
+    vx: sin(a) * sp,
+    vy: cos(a) * sp * 0.85,
+    r: random(st.size[0], st.size[1]) * k,
+    c: c,
+    life: life,
+    max: life,
+    ph: random(TWO_PI),
+    glow: s > 0.75                                       // 활짝일 때만 반짝임
+  });
+}
+
+function draw() {
+  background(0);
+
+  const vw = video.elt ? video.elt.videoWidth : 0;
+  const vh = video.elt ? video.elt.videoHeight : 0;
+
+  if (!vw || !vh) {
+    noStroke(); fill(220); textSize(20); textAlign(LEFT, TOP);
+    text('카메라 준비 중...', 20, 20);
+    return;
+  }
+
+  // 화면을 꽉 채우도록 덮기 (넘치는 쪽은 잘림)
+  const k  = max(width / vw, height / vh);
+  const sw = vw * k;
+  const sh = vh * k;
+  const sx = (width  - sw) / 2;
+  const sy = (height - sh) / 2;
+
+  let open = 0;
+  let cx = 0, cy = 0;
+  const dt = min(deltaTime, 50);
+
+  if (faces.length > 0) {
+    const face = faces[0];
+    open = face.lips.height / face.faceOval.width;
+    cx = sx + face.lips.centerX * k;
+    cy = sy + face.lips.centerY * k;
+  }
+
+  const si = stageIndex(open);
+  const st = STAGES[si];
+  const s  = constrain(map(open, OPEN_MIN, OPEN_FULL, 0, 1), 0, 1);
+
+  push();
+  translate(width, 0);
+  scale(-1, 1);                      // 거울
+
+  image(video, sx, sy, sw, sh);
+
+  // --- 입 주변 번짐 (많이 벌렸을 때만) ---
+  if (si >= 2 && faces.length > 0) {
+    const g = (s - 0.4) / 0.6;
+    noStroke();
+    for (let i = 4; i >= 1; i--) {
+      fill(255, 225, 170, 12 * g * i);
+      circle(cx, cy, (50 + i * 60) * k * (0.5 + g));
+    }
+  }
+
+  // --- 생성 ---
+  if (si > 0) {
+    spawnAcc += dt * st.rate;
+    while (spawnAcc >= 1) { spawn(cx, cy, k, st, s); spawnAcc -= 1; }
+  } else {
+    spawnAcc = 0;
+  }
+
+  // --- 알갱이 (얼굴 점보다 먼저) ---
+  noStroke();
+  for (let i = drops.length - 1; i >= 0; i--) {
+    const d = drops[i];
+    d.x += d.vx;
+    d.y += d.vy;
+    d.vy += 0.28 * k;                // 중력
+    d.vx *= 0.995;
+    d.life -= dt;
+
+    const t = constrain(d.life / d.max, 0, 1);
+    if (t <= 0 || d.y > height + 60) { drops.splice(i, 1); continue; }
+
+    const flick = d.glow ? 1 + 0.22 * sin(frameCount * 0.35 + d.ph) : 1;
+    fill(d.c[0], d.c[1], d.c[2], 255 * t);
+    circle(d.x, d.y, d.r * (0.35 + t * 0.65) * flick);
+  }
+
+  // --- 얼굴 점 (항상 맨 위) ---
+  if (faces.length > 0) {
+    const kp = faces[0].keypoints;
+    noStroke();
+    fill(80, 255, 190, 235);
+    const r = max(3, 2.4 * k);
+    for (let i = 0; i < kp.length; i++) {
+      circle(sx + kp[i].x * k, sy + kp[i].y * k, r);
+    }
+  }
+
+  pop();
+
+  drawHud(open, si, st, s);
+
+  if (DEBUG) {
+    textAlign(RIGHT, TOP); textSize(15); fill(255, 200); noStroke();
+    text('알갱이 ' + drops.length + '   ' + vw + '×' + vh +
+         '   화면 ' + width + '×' + height +
+         '   fps ' + nf(frameRate(), 2, 0), width - 16, 16);
+  }
+}
+
+// ---- 왼쪽 위 계기판 ----
+function drawHud(open, si, st, s) {
+  const u  = constrain(height / 800, 0.75, 2.2);   // 화면 크기에 맞춘 배율
+  const x  = 26 * u, y = 24 * u;
+  const bw = 230 * u, bh = 16 * u;
+
+  shownOpen += (open - shownOpen) * 0.25;          // 숫자가 덜 떨리게
+
+  const col = st.colors[0];
+
+  noStroke();
+  fill(0, 110);
+  rect(x - 14 * u, y - 12 * u, bw + 28 * u, 96 * u, 12 * u);
+
+  textAlign(LEFT, TOP);
+  fill(235, 210);
+  textSize(15 * u);
+  text('입 벌림', x, y);
+
+  fill(255);
+  textSize(34 * u);
+  text(nf(shownOpen, 1, 2), x, y + 18 * u);
+
+  textAlign(RIGHT, TOP);
+  fill(col[0], col[1], col[2]);
+  textSize(22 * u);
+  text(st.name, x + bw, y + 26 * u);
+
+  // 막대
+  const by = y + 62 * u;
+  noStroke();
+  fill(255, 45);
+  rect(x, by, bw, bh, bh / 2);
+  fill(col[0], col[1], col[2], 240);
+  rect(x, by, max(bh, bw * s), bh, bh / 2);
+
+  // 단계 경계선
+  stroke(255, 90); strokeWeight(1.5 * u);
+  [0.26, 0.34].forEach((v) => {
+    const px = x + bw * constrain(map(v, OPEN_MIN, OPEN_FULL, 0, 1), 0, 1);
+    line(px, by, px, by + bh);
+  });
+  noStroke();
+
+  // 아래 안내
+  textAlign(CENTER, BOTTOM);
+  textSize(max(22, height * 0.035));
+  fill(0, 140);
+  text(msg ? msg : '입을 벌려 보세요', width / 2 + 2, height - 26 + 2);
+  fill(255, 235);
+  text(msg ? msg : '입을 벌려 보세요', width / 2, height - 26);
+}
+</script>
+</body>
+</html>
