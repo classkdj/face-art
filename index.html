@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<title>입에서 쏟아지는 빛</title>
+<title>입에서 쏟아지는 것</title>
 <script src="https://cdn.jsdelivr.net/npm/p5@1.11.11/lib/p5.min.js"></script>
 <style>
   html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 100%; }
@@ -38,29 +38,50 @@
 <script>
 let video, faceMesh;
 let faces = [];
-let drops = [];
+let bits = [];
 let msg = '불러오는 중...';
 let spawnAcc = 0;
 let started = false;
 let wakeLock = null;
 let shownOpen = 0;
 
+// 사람이 바뀔 때마다 고르는 표현
+let mode = 0;
+let present = false;
+let lastSeen = -99999;
+let flashUntil = 0;
+let poolAmt = 0;
+
 const DEBUG     = new URLSearchParams(location.search).has('debug');
 const OPEN_MIN  = 0.18;
 const OPEN_FULL = 0.42;
-const MAX_DROPS = 360;
+const GAP_MS    = 2000;     // 이만큼 얼굴이 없으면 다음 사람으로 본다
 const RATE_SAFE = 1;        // 전체 생성량 배율 (느리면 0.7 등으로 줄이기)
 
-// 단계별 성질 — 입을 벌릴수록 아래로 내려간다
+// 입을 벌린 정도 — 이름과 생성량만 단계로 둔다
 const STAGES = [
-  { name: '다물었어요', rate: 0,    speed: [0, 0],   spread: 0,    size: [0, 0],   life: [0, 0],
-    colors: [[160, 200, 220]] },
-  { name: '살짝',       rate: 0.04, speed: [2, 5],   spread: 0.20, size: [7, 16],  life: [800, 1400],
-    colors: [[120, 230, 255], [160, 255, 220], [180, 200, 255]] },
-  { name: '보통',       rate: 0.11, speed: [4, 9],   spread: 0.42, size: [11, 26], life: [1000, 1700],
-    colors: [[160, 255, 220], [255, 230, 140], [255, 255, 255], [140, 220, 255]] },
-  { name: '활짝!',      rate: 0.24, speed: [7, 16],  spread: 0.78, size: [14, 40], life: [1100, 2000],
-    colors: [[255, 120, 180], [255, 200, 80], [255, 255, 255], [180, 255, 255], [255, 150, 255]] }
+  { name: '다물었어요', rate: 0     },
+  { name: '살짝',       rate: 0.045 },
+  { name: '보통',       rate: 0.12  },
+  { name: '활짝!',      rate: 0.26  }
+];
+
+const PALETTE = [
+  [[160, 200, 220]],
+  [[120, 230, 255], [160, 255, 220], [180, 200, 255]],
+  [[160, 255, 220], [255, 230, 140], [255, 255, 255], [140, 220, 255]],
+  [[255, 120, 180], [255, 200, 80], [255, 255, 255], [180, 255, 255], [255, 150, 255]]
+];
+
+const WORDS = ['중력','관성','파동','에너지','마찰','가속도','전자','원자','자기장',
+               '속도','운동량','전류','질량','힘','진동','굴절','반사','회절','빛',
+               '열','부피','밀도','주기','전압','저항'];
+
+const MODES = [
+  { key: 'words',   name: '글자',     rate: 0.30, cap:  60 },
+  { key: 'bubbles', name: '비눗방울', rate: 0.75, cap: 130 },
+  { key: 'pool',    name: '물',       rate: 1.35, cap: 320 },
+  { key: 'rays',    name: '빛',       rate: 0.45, cap: 110 }
 ];
 
 function loadLib(src) {
@@ -121,6 +142,7 @@ document.addEventListener('visibilitychange', () => {
 function setup() {
   createCanvas(windowWidth, windowHeight);
   pixelDensity(1);
+  mode = floor(random(MODES.length));
 
   video = createCapture({ video: { facingMode: 'user' }, audio: false });
   video.hide();
@@ -147,24 +169,70 @@ function stageIndex(open) {
   return 3;
 }
 
-function spawn(cx, cy, k, st, s) {
-  if (drops.length >= MAX_DROPS) return;
-  const c = st.colors[floor(random(st.colors.length))];
-  const a = random(-PI * st.spread, PI * st.spread);
-  const sp = random(st.speed[0], st.speed[1]) * k;
-  const life = random(st.life[0], st.life[1]);
-  drops.push({
-    x: cx + random(-14, 14) * k,
-    y: cy + random(-6, 6) * k,
-    vx: sin(a) * sp,
-    vy: cos(a) * sp * 0.85,
-    r: random(st.size[0], st.size[1]) * k,
-    c: c,
-    life: life,
-    max: life,
-    ph: random(TWO_PI),
-    glow: s > 0.75
-  });
+// 다음 사람에게는 다른 것이 나오도록
+function pickMode() {
+  let n = mode;
+  if (MODES.length > 1) {
+    while (n === mode) n = floor(random(MODES.length));
+  }
+  mode = n;
+  bits = [];
+  poolAmt = 0;
+  flashUntil = millis() + 2200;
+}
+
+function spawn(cx, cy, k, si, s) {
+  const M = MODES[mode];
+  if (bits.length >= M.cap) return;
+  const pal = PALETTE[si];
+  const c = pal[floor(random(pal.length))];
+  const b = { c: c, ph: random(TWO_PI), life: 0, max: 1 };
+
+  if (M.key === 'words') {
+    const a = random(-PI * (0.18 + s * 0.45), PI * (0.18 + s * 0.45));
+    const sp = random(2.5, 5 + s * 7) * k;
+    b.x = cx + random(-10, 10) * k;
+    b.y = cy;
+    b.vx = sin(a) * sp;
+    b.vy = cos(a) * sp * 0.8;
+    b.sz = random(16, 26 + s * 34) * k;
+    b.rot = random(-0.35, 0.35);
+    b.vrot = random(-0.02, 0.02);
+    b.word = WORDS[floor(random(WORDS.length))];
+    b.max = random(1500, 2400);
+
+  } else if (M.key === 'bubbles') {
+    const a = random(-PI * (0.22 + s * 0.5), PI * (0.22 + s * 0.5));
+    const sp = random(1.5, 3 + s * 5) * k;
+    b.x = cx + random(-16, 16) * k;
+    b.y = cy;
+    b.vx = sin(a) * sp * 0.8;
+    b.vy = -abs(cos(a)) * sp;          // 떠오른다
+    b.r = random(8, 18 + s * 40) * k;
+    b.amp = random(0.5, 2.2) * k;
+    b.max = random(2200, 4200);
+
+  } else if (M.key === 'pool') {
+    b.c = [random(120, 180), random(215, 245), 255];     // 고인 물과 같은 물빛
+    const a = random(-PI * (0.12 + s * 0.3), PI * (0.12 + s * 0.3));
+    const sp = random(3, 6 + s * 9) * k;
+    b.x = cx + random(-12, 12) * k;
+    b.y = cy;
+    b.vx = sin(a) * sp;
+    b.vy = cos(a) * sp;
+    b.r = random(4, 9 + s * 12) * k;
+    b.max = 6000;
+
+  } else {                              // rays
+    const a = random(TWO_PI);
+    b.ang = a;
+    b.x = cx; b.y = cy;
+    b.len = 0;
+    b.grow = random(9, 16 + s * 26) * k;
+    b.w = random(2, 4 + s * 12) * k;
+    b.max = random(420, 760);
+  }
+  bits.push(b);
 }
 
 function draw() {
@@ -186,62 +254,57 @@ function draw() {
   const sx = (width  - sw) / 2;
   const sy = (height - sh) / 2;
 
-  let open = 0;
-  let cx = 0, cy = 0;
+  // 거울은 영상에만 건다. 글자가 뒤집히면 안 되니 나머지는 바로 그린다
+  push();
+  translate(width, 0);
+  scale(-1, 1);
+  image(video, sx, sy, sw, sh);
+  pop();
+
+  const now = millis();
+  let open = 0, cx = 0, cy = 0;
   const dt = min(deltaTime, 50);
 
   if (faces.length > 0) {
     const face = faces[0];
     open = face.lips.height / face.faceOval.width;
-    cx = sx + face.lips.centerX * k;
+    cx = width - (sx + face.lips.centerX * k);     // 거울 좌표로
     cy = sy + face.lips.centerY * k;
+
+    if (!present) {
+      if (now - lastSeen > GAP_MS) pickMode();     // 다음 사람
+      present = true;
+    }
+    lastSeen = now;
+  } else if (present && now - lastSeen > GAP_MS) {
+    present = false;
   }
 
   const si = stageIndex(open);
   const st = STAGES[si];
   const s  = constrain(map(open, OPEN_MIN, OPEN_FULL, 0, 1), 0, 1);
+  const M  = MODES[mode];
 
-  push();
-  translate(width, 0);
-  scale(-1, 1);                      // 거울
-
-  image(video, sx, sy, sw, sh);
-
-  // --- 입 주변 번짐 (많이 벌렸을 때만) ---
+  // --- 입 주변 번짐 ---
   if (si >= 2 && faces.length > 0) {
     const g = (s - 0.4) / 0.6;
     noStroke();
     for (let i = 4; i >= 1; i--) {
-      fill(255, 225, 170, 12 * g * i);
-      circle(cx, cy, (50 + i * 60) * k * (0.5 + g));
+      fill(255, 225, 170, 7 * g * i);
+      circle(cx, cy, (40 + i * 40) * k * (0.5 + g));
     }
   }
 
   // --- 생성 ---
-  if (si > 0) {
-    spawnAcc += dt * st.rate * RATE_SAFE;
-    while (spawnAcc >= 1) { spawn(cx, cy, k, st, s); spawnAcc -= 1; }
+  if (si > 0 && faces.length > 0) {
+    spawnAcc += dt * st.rate * M.rate * RATE_SAFE;
+    while (spawnAcc >= 1) { spawn(cx, cy, k, si, s); spawnAcc -= 1; }
   } else {
     spawnAcc = 0;
   }
 
-  // --- 알갱이 (얼굴 점보다 먼저) ---
-  noStroke();
-  for (let i = drops.length - 1; i >= 0; i--) {
-    const d = drops[i];
-    d.x += d.vx;
-    d.y += d.vy;
-    d.vy += 0.28 * k;
-    d.vx *= 0.995;
-    d.life -= dt;
-
-    const t = constrain(d.life / d.max, 0, 1);
-    if (t <= 0 || d.y > height + 60) { drops.splice(i, 1); continue; }
-
-    const flick = d.glow ? 1 + 0.22 * sin(frameCount * 0.35 + d.ph) : 1;
-    fill(d.c[0], d.c[1], d.c[2], 255 * t);
-    circle(d.x, d.y, d.r * (0.35 + t * 0.65) * flick);
-  }
+  if (M.key === 'pool') drawPool(k, dt);
+  drawBits(k, dt, si);
 
   // --- 얼굴 점 (항상 맨 위) ---
   if (faces.length > 0) {
@@ -250,35 +313,134 @@ function draw() {
     fill(80, 255, 190, 235);
     const r = max(3, 2.4 * k);
     for (let i = 0; i < kp.length; i++) {
-      circle(sx + kp[i].x * k, sy + kp[i].y * k, r);
+      circle(width - (sx + kp[i].x * k), sy + kp[i].y * k, r);
     }
   }
 
-  pop();
-
-  drawHud(open, si, st, s);
+  drawHud(open, si, st, s, M);
 
   if (DEBUG) {
     textAlign(RIGHT, TOP); textSize(15); fill(255, 200); noStroke();
-    text('알갱이 ' + drops.length + '   ' + vw + '×' + vh +
+    text(M.key + '  알갱이 ' + bits.length + '   ' + vw + '×' + vh +
          '   화면 ' + width + '×' + height +
          '   fps ' + nf(frameRate(), 2, 0), width - 16, 16);
   }
 }
 
+// ---- 네 가지 표현 ----
+function drawBits(k, dt, si) {
+  const M = MODES[mode];
+  const surf = height - poolH();
+
+  for (let i = bits.length - 1; i >= 0; i--) {
+    const b = bits[i];
+    b.life += dt;
+    const t = constrain(1 - b.life / b.max, 0, 1);
+    if (t <= 0) { bits.splice(i, 1); continue; }
+
+    if (M.key === 'words') {
+      b.x += b.vx; b.y += b.vy;
+      b.vy += 0.26 * k; b.vx *= 0.995;
+      b.rot += b.vrot;
+      if (b.y > height + 80) { bits.splice(i, 1); continue; }
+      push();
+      translate(b.x, b.y);
+      rotate(b.rot);
+      noStroke();
+      textAlign(CENTER, CENTER);
+      textStyle(BOLD);
+      fill(0, 150 * t);
+      textSize(b.sz);
+      text(b.word, 2, 3);
+      fill(b.c[0], b.c[1], b.c[2], 255 * t);
+      text(b.word, 0, 0);
+      pop();
+
+    } else if (M.key === 'bubbles') {
+      b.x += b.vx + sin(b.life * 0.004 + b.ph) * b.amp;
+      b.y += b.vy;
+      b.vy += 0.012 * k;                 // 조금씩 느려지며 떠오른다
+      b.vx *= 0.995;
+      if (b.y < -100) { bits.splice(i, 1); continue; }
+      const pop_ = t < 0.18 ? 1 + (0.18 - t) * 4 : 1;
+      const d = b.r * 2 * pop_;
+      noFill();
+      strokeWeight(max(1.2, 2.2 * k));
+      stroke(b.c[0], b.c[1], b.c[2], 210 * t);
+      circle(b.x, b.y, d);
+      noStroke();
+      fill(b.c[0], b.c[1], b.c[2], 26 * t);
+      circle(b.x, b.y, d);
+      fill(255, 230 * t);
+      circle(b.x - d * 0.22, b.y - d * 0.24, max(2, d * 0.12));
+
+    } else if (M.key === 'pool') {
+      b.x += b.vx; b.y += b.vy;
+      b.vy += 0.4 * k; b.vx *= 0.995;
+      if (b.y >= surf) {                 // 바닥에 닿으면 고인다
+        poolAmt += 0.9;
+        bits.splice(i, 1);
+        continue;
+      }
+      noStroke();
+      fill(b.c[0], b.c[1], b.c[2], 235);
+      ellipse(b.x, b.y, b.r * 0.9, b.r * 1.5);
+
+    } else {                              // rays
+      b.len += b.grow;
+      const x2 = b.x + cos(b.ang) * b.len;
+      const y2 = b.y + sin(b.ang) * b.len;
+      strokeCap(ROUND);
+      strokeWeight(b.w * (0.3 + t * 0.7));
+      stroke(b.c[0], b.c[1], b.c[2], 200 * t * t);
+      line(b.x + cos(b.ang) * b.len * 0.35,
+           b.y + sin(b.ang) * b.len * 0.35, x2, y2);
+      noStroke();
+    }
+  }
+  textStyle(NORMAL);
+  noStroke();
+}
+
+function poolH() {
+  return min(height * 0.55, poolAmt);
+}
+
+function drawPool(k, dt) {
+  poolAmt = max(0, poolAmt - dt * 0.022);      // 천천히 빠진다
+  const h = poolH();
+  if (h < 1) return;
+  const lvl = height - h;
+  const t = millis() * 0.001;
+
+  noStroke();
+  for (let layer = 0; layer < 2; layer++) {
+    fill(layer ? 120 : 70, layer ? 210 : 170, 255, layer ? 90 : 150);
+    beginShape();
+    vertex(0, height + 10);
+    for (let x = 0; x <= width + 20; x += 24) {
+      const y = lvl + sin(x * 0.011 + t * (2.1 + layer * 0.7)) * 7 * k
+                    + sin(x * 0.027 - t * 1.4) * 3.5 * k
+                    + layer * 6 * k;
+      vertex(x, y);
+    }
+    vertex(width + 20, height + 10);
+    endShape(CLOSE);
+  }
+}
+
 // ---- 왼쪽 위 계기판 ----
-function drawHud(open, si, st, s) {
+function drawHud(open, si, st, s, M) {
   const u  = constrain(height / 800, 0.75, 2.2);
   const x  = 26 * u, y = 24 * u;
   const bw = 230 * u, bh = 16 * u;
 
   shownOpen += (open - shownOpen) * 0.25;
-
-  const col = st.colors[0];
+  const col = PALETTE[si][0];
 
   noStroke();
   fill(0, 110);
-  rect(x - 14 * u, y - 12 * u, bw + 28 * u, 96 * u, 12 * u);
+  rect(x - 14 * u, y - 12 * u, bw + 28 * u, 124 * u, 12 * u);
 
   textAlign(LEFT, TOP);
   fill(235, 210);
@@ -307,6 +469,25 @@ function drawHud(open, si, st, s) {
     line(px, by, px, by + bh);
   });
   noStroke();
+
+  textAlign(LEFT, TOP);
+  fill(235, 150);
+  textSize(14 * u);
+  text('지금은  ' + M.name + '  ·  사람이 바뀌면 달라져요', x, by + bh + 9 * u);
+
+  // 새로 고른 표현을 잠깐 크게
+  if (millis() < flashUntil) {
+    const left = (flashUntil - millis()) / 2200;
+    const a = constrain(left * 3, 0, 1) * 255;
+    textAlign(CENTER, CENTER);
+    textSize(max(40, height * 0.085));
+    textStyle(BOLD);
+    fill(0, a * 0.5);
+    text(M.name, width / 2 + 3, height * 0.42 + 3);
+    fill(255, a);
+    text(M.name, width / 2, height * 0.42);
+    textStyle(NORMAL);
+  }
 
   textAlign(CENTER, BOTTOM);
   textSize(max(22, height * 0.035));
