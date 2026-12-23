@@ -9,13 +9,21 @@
   html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 100%; }
   canvas { display: block; }
   #tap {
-    position: fixed; inset: 0; z-index: 10;
+    position: fixed; inset: 0; z-index: 20;
     background: #000; color: #fff;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     gap: 18px; font-family: system-ui, -apple-system, sans-serif; text-align: center;
   }
   #tap b { font-size: 34px; font-weight: 700; }
   #tap span { font-size: 18px; color: #9aa; }
+  #fs {
+    position: fixed; right: 16px; bottom: 16px; z-index: 15;
+    padding: 12px 18px; min-height: 48px;
+    font-family: system-ui, -apple-system, sans-serif; font-size: 16px;
+    color: #fff; background: rgba(0,0,0,.55); border: 1px solid rgba(255,255,255,.35);
+    border-radius: 10px; cursor: pointer;
+  }
+  #fs[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -25,6 +33,8 @@
   <span>전체 화면으로 바뀌고 카메라가 켜집니다</span>
 </div>
 
+<button id="fs" hidden>전체화면</button>
+
 <script>
 let video, faceMesh;
 let faces = [];
@@ -33,12 +43,13 @@ let msg = '불러오는 중...';
 let spawnAcc = 0;
 let started = false;
 let wakeLock = null;
-let shownOpen = 0;                 // 화면에 표시할 때 부드럽게
+let shownOpen = 0;
 
 const DEBUG     = new URLSearchParams(location.search).has('debug');
-const OPEN_MIN  = 0.18;            // 이 값을 넘으면 쏟아지기 시작
-const OPEN_FULL = 0.42;            // 이쯤이면 최대
+const OPEN_MIN  = 0.18;
+const OPEN_FULL = 0.42;
 const MAX_DROPS = 360;
+const RATE_SAFE = 1;        // 전체 생성량 배율 (느리면 0.7 등으로 줄이기)
 
 // 단계별 성질 — 입을 벌릴수록 아래로 내려간다
 const STAGES = [
@@ -61,25 +72,50 @@ function loadLib(src) {
 }
 
 // ---- 전체화면 · 가로 고정 · 화면 꺼짐 방지 ----
-async function enterShowMode() {
-  if (started) return;
-  started = true;
-  document.getElementById('tap').style.display = 'none';
-  try { await document.documentElement.requestFullscreen(); } catch (e) {}
+const fsBtn = document.getElementById('fs');
+
+function isFull() {
+  return !!(document.fullscreenElement || document.webkitFullscreenElement);
+}
+
+async function goFullscreen() {
+  const el = document.documentElement;
+  try {
+    if (el.requestFullscreen) await el.requestFullscreen();
+    else if (el.webkitRequestFullscreen) await el.webkitRequestFullscreen();
+  } catch (e) {}
   try { await screen.orientation.lock('landscape'); } catch (e) {}
   requestWakeLock();
+  updateFsBtn();
+}
+
+function updateFsBtn() {
+  fsBtn.hidden = !started || isFull();
 }
 
 async function requestWakeLock() {
   try {
-    if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+    if ('wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    }
   } catch (e) {}
 }
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') requestWakeLock();
-});
+
+function enterShowMode() {
+  if (started) return;
+  started = true;
+  document.getElementById('tap').style.display = 'none';
+  goFullscreen();
+}
+
 document.getElementById('tap').addEventListener('click', enterShowMode);
-document.getElementById('tap').addEventListener('touchstart', enterShowMode);
+fsBtn.addEventListener('click', goFullscreen);
+document.addEventListener('fullscreenchange', updateFsBtn);
+document.addEventListener('webkitfullscreenchange', updateFsBtn);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') { requestWakeLock(); updateFsBtn(); }
+});
 
 // ---- p5 ----
 function setup() {
@@ -114,7 +150,7 @@ function stageIndex(open) {
 function spawn(cx, cy, k, st, s) {
   if (drops.length >= MAX_DROPS) return;
   const c = st.colors[floor(random(st.colors.length))];
-  const a = random(-PI * st.spread, PI * st.spread);     // 벌릴수록 넓게 퍼진다
+  const a = random(-PI * st.spread, PI * st.spread);
   const sp = random(st.speed[0], st.speed[1]) * k;
   const life = random(st.life[0], st.life[1]);
   drops.push({
@@ -127,7 +163,7 @@ function spawn(cx, cy, k, st, s) {
     life: life,
     max: life,
     ph: random(TWO_PI),
-    glow: s > 0.75                                       // 활짝일 때만 반짝임
+    glow: s > 0.75
   });
 }
 
@@ -183,7 +219,7 @@ function draw() {
 
   // --- 생성 ---
   if (si > 0) {
-    spawnAcc += dt * st.rate;
+    spawnAcc += dt * st.rate * RATE_SAFE;
     while (spawnAcc >= 1) { spawn(cx, cy, k, st, s); spawnAcc -= 1; }
   } else {
     spawnAcc = 0;
@@ -195,7 +231,7 @@ function draw() {
     const d = drops[i];
     d.x += d.vx;
     d.y += d.vy;
-    d.vy += 0.28 * k;                // 중력
+    d.vy += 0.28 * k;
     d.vx *= 0.995;
     d.life -= dt;
 
@@ -232,11 +268,11 @@ function draw() {
 
 // ---- 왼쪽 위 계기판 ----
 function drawHud(open, si, st, s) {
-  const u  = constrain(height / 800, 0.75, 2.2);   // 화면 크기에 맞춘 배율
+  const u  = constrain(height / 800, 0.75, 2.2);
   const x  = 26 * u, y = 24 * u;
   const bw = 230 * u, bh = 16 * u;
 
-  shownOpen += (open - shownOpen) * 0.25;          // 숫자가 덜 떨리게
+  shownOpen += (open - shownOpen) * 0.25;
 
   const col = st.colors[0];
 
@@ -258,7 +294,6 @@ function drawHud(open, si, st, s) {
   textSize(22 * u);
   text(st.name, x + bw, y + 26 * u);
 
-  // 막대
   const by = y + 62 * u;
   noStroke();
   fill(255, 45);
@@ -266,7 +301,6 @@ function drawHud(open, si, st, s) {
   fill(col[0], col[1], col[2], 240);
   rect(x, by, max(bh, bw * s), bh, bh / 2);
 
-  // 단계 경계선
   stroke(255, 90); strokeWeight(1.5 * u);
   [0.26, 0.34].forEach((v) => {
     const px = x + bw * constrain(map(v, OPEN_MIN, OPEN_FULL, 0, 1), 0, 1);
@@ -274,7 +308,6 @@ function drawHud(open, si, st, s) {
   });
   noStroke();
 
-  // 아래 안내
   textAlign(CENTER, BOTTOM);
   textSize(max(22, height * 0.035));
   fill(0, 140);
